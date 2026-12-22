@@ -209,8 +209,13 @@ def download_with_aria2(repo: str, selected, target_root: str, hf_token: str | N
             current_bytes = 0
             for p in local_paths:
                 try:
-                    if os.path.isfile(p):
-                        current_bytes += os.path.getsize(p)
+                    st = os.stat(p)
+                    # aria2c writes chunks sparsely across the file; st_blocks * 512
+                    # gives the true physical bytes written so far instead of the
+                    # sparse logical file length.
+                    allocated = getattr(st, "st_blocks", 0) * 512
+                    actual = min(st.st_size, allocated) if allocated > 0 else st.st_size
+                    current_bytes += actual
                 except OSError:
                     pass
             now = time.monotonic()
