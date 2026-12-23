@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -341,8 +342,144 @@ def main():
     else:
         exec_args = [llama_bin, *argv]
 
-    print(f"[covebox-engine] Launching llama-server...", flush=True)
-    os.execv(llama_bin, exec_args)
+    duration_sec = _parse_positive_int(os.environ.get("COVEBOX_DURATION_SECONDS"))
+    max_boot_sec = _parse_positive_int(os.environ.get("COVEBOX_MAX_BOOT_SECONDS")) or 1500
+
+    print("[covebox-engine] Launching llama-server...", flush=True)
+    proc = subprocess.Popen(exec_args)
+
+    def forward_sig(signum, _frame):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    signal.signal(signal.SIGTERM, forward_sig)
+    signal.signal(signal.SIGINT, forward_sig)
+
+    watchdog = threading.Thread(
+        target=run_self_terminate_watchdog,
+        args=(proc, port, duration_sec, max_boot_sec),
+        daemon=True,
+    )
+    watchdog.start()
+
+    exit_code = proc.wait()
+    if exit_code != 0:
+        print(
+            f"[covebox-engine] llama-server exited unexpectedly ({exit_code}); self-terminating pod to stop billing.",
+            flush=True,
+        )
+        self_terminate_pod("llama_server_exit")
+    sys.exit(exit_code)
+
+
+def _parse_positive_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(raw.strip())
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _is_local_health_ok(port: int) -> bool:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def self_terminate_pod(reason: str):
+    pod_id = (os.environ.get("RUNPOD_POD_ID") or "").strip()
+    api_key = (os.environ.get("RUNPOD_API_KEY") or "").strip()
+    print(f"[covebox-engine] Triggering self-termination ({reason}) for pod {pod_id or 'unknown'}", flush=True)
+
+    # 1. Preferred: direct RunPod GraphQL podTerminate using RunPod's injected pod-scoped API key
+    if pod_id and api_key:
+        try:
+            body = json.dumps(
+                {
+                    "query": "mutation Terminate($input: PodTerminateInput!) { podTerminate(input: $input) }",
+                    "variables": {"input": {"podId": pod_id}},
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.runpod.io/graphql",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                print(f"[covebox-engine] podTerminate response: {resp.status}", flush=True)
+        except Exception as exc:
+            print(f"[covebox-engine] GraphQL podTerminate error: {exc}", flush=True)
+
+    # 2. Backup: runpodctl if available in the runtime
+    if pod_id and shutil.which("runpodctl"):
+        try:
+            subprocess.run(["runpodctl", "remove", "pod", pod_id], timeout=15)
+        except Exception as exc:
+            print(f"[covebox-engine] runpodctl remove error: {exc}", flush=True)
+
+
+def run_self_terminate_watchdog(
+    proc: subprocess.Popen,
+    port: int,
+    duration_sec: int | None,
+    max_boot_sec: int,
+):
+    """
+    Autonomous failsafe watchdog:
+    - If the model fails to reach /health 200 within max_boot_sec, self-terminate.
+    - Once /health 200 is reached on a one-time pass (duration_sec set),
+      wait duration_sec + 90s grace (letting Covebox's server reaper go first),
+      then self-terminate so a server outage can NEVER drain RunPod balance.
+    """
+    boot_start = time.monotonic()
+    ready_at: float | None = None
+
+    while proc.poll() is None:
+        now = time.monotonic()
+        if ready_at is None:
+            if _is_local_health_ok(port):
+                ready_at = now
+                print(
+                    f"[covebox-engine] Model online; failsafe timer armed ({duration_sec or 'auto-renew'}s).",
+                    flush=True,
+                )
+            elif now - boot_start >= max_boot_sec:
+                print(
+                    f"[covebox-engine] Boot exceeded {max_boot_sec}s without becoming healthy; self-terminating.",
+                    flush=True,
+                )
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                self_terminate_pod("boot_timeout")
+                return
+        elif duration_sec is not None:
+            # 90s grace so Covebox's primary reaper terminates cleanly first
+            if now - ready_at >= duration_sec + 90:
+                print(
+                    f"[covebox-engine] Pass duration ({duration_sec}s) elapsed; self-terminating pod.",
+                    flush=True,
+                )
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                self_terminate_pod("duration_expired")
+                return
+
+        time.sleep(5)
 
 
 if __name__ == "__main__":
