@@ -6,7 +6,8 @@ Wraps `vllm serve` for safetensors repositories (BF16, FP8, AWQ, GPTQ, NVFP4) wi
 2. 16-connection parallel safetensors downloads via aria2c
 3. Live /boot-status JSON telemetry on port 8080 until vLLM takes over
 4. Dynamic GPU tensor-parallelism, VRAM-aware headroom tuning, and config.json clamping
-5. Autonomous COVEBOX_DURATION_SECONDS / COVEBOX_MAX_BOOT_SECONDS & crash self-termination
+5. Tool-call and reasoning parsers matched to the model's chat template
+6. Autonomous COVEBOX_DURATION_SECONDS / COVEBOX_MAX_BOOT_SECONDS & crash self-termination
 """
 
 import json
@@ -21,6 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from boot_failure import BootLog, hold_for_collection, stop_process
 
 BOOT_STATE = {
     "phase": "resolving",
@@ -315,7 +318,91 @@ def inspect_local_config(model_dir: str) -> dict:
         return {}
 
 
-def resolve_max_model_len(cfg: dict, requested_ctx: int, headroom_gb: float) -> int:
+def read_chat_template(model_dir: str) -> str:
+    try:
+        with open(os.path.join(model_dir, "chat_template.jinja"), "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(model_dir, "tokenizer_config.json"), "r", encoding="utf-8") as fh:
+            template = json.load(fh).get("chat_template") or ""
+        return template if isinstance(template, str) else json.dumps(template)
+    except Exception:
+        return ""
+
+
+def detect_parsers(cfg: dict, template: str) -> tuple[str | None, str | None]:
+    """Returns (tool_call_parser, reasoning_parser); None when the format is not recognised."""
+    model_type = str(cfg.get("model_type") or "").lower()
+
+    tool_parser = None
+    if model_type == "gpt_oss":
+        tool_parser = "openai"
+    elif "<tool_call>" in template and "<function=" in template:
+        tool_parser = "qwen3_coder"
+    elif "<|tool_call>" in template and model_type.startswith("gemma4"):
+        tool_parser = "gemma4"
+    elif "[TOOL_CALLS]" in template:
+        tool_parser = "mistral"
+    elif "<tool_call>" in template and "<arg_key>" not in template:
+        tool_parser = "hermes"
+
+    reasoning_parser = None
+    if model_type == "gpt_oss":
+        reasoning_parser = "openai_gptoss"
+    elif "enable_thinking" in template:
+        if model_type.startswith("nemotron_h"):
+            reasoning_parser = "nemotron_v3"
+        elif model_type.startswith("qwen3"):
+            reasoning_parser = "qwen3"
+        elif model_type.startswith("gemma4"):
+            reasoning_parser = "gemma4"
+
+    return tool_parser, reasoning_parser
+
+
+def get_text_config(cfg: dict) -> dict:
+    for key in ("text_config", "llm_config"):
+        if isinstance(cfg.get(key), dict):
+            return cfg[key]
+    return cfg
+
+
+def uses_fp8_kv_cache(cfg: dict) -> bool:
+    quant_cfg = cfg.get("quantization_config")
+    kv_scheme = quant_cfg.get("kv_cache_scheme") if isinstance(quant_cfg, dict) else None
+    return isinstance(kv_scheme, dict) and kv_scheme.get("num_bits") == 8
+
+
+def estimate_fitting_ctx(cfg: dict, total_vram_gib: float, weight_gb: float, gpu_util: float) -> int:
+    """Tokens whose KV cache fits in half of the VRAM left after weights and 4 GiB runtime overhead."""
+    text = get_text_config(cfg)
+    heads = text.get("num_attention_heads")
+    kv_heads = text.get("num_key_value_heads") or heads
+    head_dim = text.get("head_dim")
+    if not head_dim and heads and text.get("hidden_size"):
+        head_dim = text["hidden_size"] // heads
+    block_types = text.get("layers_block_type")
+    # Hybrid models only keep a KV cache for their attention layers
+    layers = (
+        block_types.count("attention")
+        if isinstance(block_types, list)
+        else text.get("num_hidden_layers")
+    )
+    if not (kv_heads and head_dim and layers) or total_vram_gib <= 0 or weight_gb <= 0:
+        return 0
+
+    bytes_per_token = layers * kv_heads * head_dim * 2 * (1 if uses_fp8_kv_cache(cfg) else 2)
+    free_bytes = (total_vram_gib * gpu_util - 4) * 2**30 - weight_gb * 1e9
+    return max(0, int(free_bytes / 2 / bytes_per_token))
+
+
+def is_nemotron_vl(cfg: dict) -> bool:
+    return str(cfg.get("model_type") or "").lower() == "nemotron_h_omni"
+
+
+def resolve_max_model_len(cfg: dict, requested_ctx: int, headroom_gb: float, fitting_ctx: int = 0) -> int:
     candidates = []
     for obj in (
         cfg,
@@ -330,15 +417,17 @@ def resolve_max_model_len(cfg: dict, requested_ctx: int, headroom_gb: float) -> 
     target = min(requested_ctx, min(candidates)) if candidates else requested_ctx
 
     # When weights occupy most of VRAM, cap context cleanly so KV + Mamba states fit
+    capped = target
     if headroom_gb > 0:
         if headroom_gb < 18:
-            target = min(target, 24576)
+            capped = min(target, 24576)
         elif headroom_gb < 28:
-            target = min(target, 32768)
+            capped = min(target, 32768)
         elif headroom_gb < 42:
-            target = min(target, 65536)
+            capped = min(target, 65536)
 
-    return max(4096, target)
+    # The caps above are a rough guess; go higher when the KV estimate shows it fits
+    return max(4096, capped, min(target, fitting_ctx))
 
 
 def build_vllm_command(
@@ -353,16 +442,27 @@ def build_vllm_command(
     alias: str | None,
     api_key: str | None,
     safe_fallback: bool = False,
+    full_ctx: bool = False,
+    tool_parser: str | None = None,
+    reasoning_parser: str | None = None,
 ) -> list[str]:
     headroom_gb = max(0.0, total_vram_gb - weight_gb) if total_vram_gb > 0 and weight_gb > 0 else 48.0
     tight_vram = safe_fallback or headroom_gb < 28.0
-    max_len = (
-        min(16384, resolve_max_model_len(cfg, requested_ctx, headroom_gb))
-        if safe_fallback
-        else resolve_max_model_len(cfg, requested_ctx, headroom_gb)
-    )
     max_seqs = 2 if safe_fallback else (4 if tight_vram else 16)
     gpu_util = "0.94" if tight_vram else "0.92"
+    # vLLM's startup profiling encodes one image as long as the whole context, which runs out of
+    # memory on Nemotron VL although the model caps real images at ~3K tokens. Skip it and leave
+    # 10% of VRAM free for real images instead.
+    skip_mm_profiling = full_ctx and is_nemotron_vl(cfg)
+    if skip_mm_profiling:
+        gpu_util = "0.90"
+
+    fitting_ctx = (
+        estimate_fitting_ctx(cfg, total_vram_gb, weight_gb, float(gpu_util)) if full_ctx else 0
+    )
+    max_len = resolve_max_model_len(cfg, requested_ctx, headroom_gb, fitting_ctx)
+    if safe_fallback:
+        max_len = min(16384, max_len)
 
     cmd = [
         vllm_bin,
@@ -395,11 +495,8 @@ def build_vllm_command(
         cmd.append("--enforce-eager")
 
     # Respect calibrated FP8 KV cache when present in config.json (cuts KV VRAM in half)
-    quant_cfg = cfg.get("quantization_config")
-    if isinstance(quant_cfg, dict):
-        kv_scheme = quant_cfg.get("kv_cache_scheme")
-        if isinstance(kv_scheme, dict) and kv_scheme.get("num_bits") == 8:
-            cmd.extend(["--kv-cache-dtype", "fp8"])
+    if uses_fp8_kv_cache(cfg):
+        cmd.extend(["--kv-cache-dtype", "fp8"])
 
     # Hybrid Mamba / Nemotron / VL models: trim SSM cache + multimodal dummy video buffers
     model_type = str(cfg.get("model_type") or "").lower()
@@ -420,8 +517,26 @@ def build_vllm_command(
     if is_vl and tight_vram:
         # Prevent vLLM multimodal profiler from allocating 10+ GB of dummy video frames
         cmd.extend(["--limit-mm-per-prompt", '{"image": 2, "video": 0}'])
+    if skip_mm_profiling:
+        cmd.append("--skip-mm-profiling")
+
+    # Without these, vLLM rejects the automatic tool calls coding agents rely on
+    if tool_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", tool_parser])
+    if reasoning_parser:
+        cmd.extend(["--reasoning-parser", reasoning_parser])
 
     return cmd
+
+
+def build_launch_commands(**kwargs) -> list[list[str]]:
+    """Launch attempts in order: full context, conservative context, then minimal memory."""
+    commands = []
+    for profile in ({"full_ctx": True}, {}, {"safe_fallback": True}):
+        cmd = build_vllm_command(**kwargs, **profile)
+        if cmd not in commands:
+            commands.append(cmd)
+    return commands
 
 
 def _parse_positive_int(raw: str | None) -> int | None:
@@ -484,6 +599,8 @@ def run_self_terminate_watchdog(
     max_boot_sec: int,
     ever_ready_event: threading.Event,
     stop_event: threading.Event,
+    boot_timed_out: threading.Event,
+    boot_log: BootLog,
 ):
     boot_start = time.monotonic()
     ready_at: float | None = None
@@ -494,22 +611,21 @@ def run_self_terminate_watchdog(
             if _is_local_health_ok(port):
                 ready_at = now
                 ever_ready_event.set()
+                boot_log.discard()
                 print(
                     f"[covebox-vllm] Model online; failsafe timer armed ({duration_sec or 'auto-renew'}s).",
                     flush=True,
                 )
             elif now - boot_start >= max_boot_sec:
                 print(
-                    f"[covebox-vllm] Boot exceeded {max_boot_sec}s without becoming healthy; self-terminating.",
+                    f"[covebox-vllm] Boot exceeded {max_boot_sec}s without becoming healthy; stopping.",
                     flush=True,
                 )
+                # main() reports the failure and terminates the pod
+                boot_timed_out.set()
                 proc = get_proc()
                 if proc is not None:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                self_terminate_pod("boot_timeout")
+                    stop_process(proc)
                 return
         elif duration_sec is not None:
             if now - ready_at >= duration_sec + 90:
@@ -595,8 +711,12 @@ def main():
     current_proc = {"proc": None}
     ever_ready = threading.Event()
     stop_watchdog = threading.Event()
+    boot_timed_out = threading.Event()
+    stopping = threading.Event()
+    boot_log = BootLog(secrets=(api_key, hf_token, os.environ.get("RUNPOD_API_KEY")))
 
     def forward_sig(signum, _frame):
+        stopping.set()
         p = current_proc["proc"]
         if p is not None:
             try:
@@ -609,53 +729,66 @@ def main():
 
     watchdog = threading.Thread(
         target=run_self_terminate_watchdog,
-        args=(lambda: current_proc["proc"], port, duration_sec, max_boot_sec, ever_ready, stop_watchdog),
+        args=(
+            lambda: current_proc["proc"],
+            port,
+            duration_sec,
+            max_boot_sec,
+            ever_ready,
+            stop_watchdog,
+            boot_timed_out,
+            boot_log,
+        ),
         daemon=True,
     )
     watchdog.start()
 
+    template = read_chat_template(model_target)
+    tool_parser, reasoning_parser = detect_parsers(cfg, template)
+    commands = build_launch_commands(
+        vllm_bin=vllm_bin,
+        model_target=model_target,
+        port=port,
+        gpu_count=gpu_count,
+        total_vram_gb=total_vram_gb,
+        weight_gb=weight_gb,
+        cfg=cfg,
+        requested_ctx=ctx_tokens,
+        alias=alias,
+        api_key=api_key,
+        tool_parser=tool_parser,
+        reasoning_parser=reasoning_parser,
+    )
+
     exit_code = 1
-    for attempt in (0, 1):
-        safe_fallback = attempt == 1
-        cmd = build_vllm_command(
-            vllm_bin=vllm_bin,
-            model_target=model_target,
-            port=port,
-            gpu_count=gpu_count,
-            total_vram_gb=total_vram_gb,
-            weight_gb=weight_gb,
-            cfg=cfg,
-            requested_ctx=ctx_tokens,
-            alias=alias,
-            api_key=api_key,
-            safe_fallback=safe_fallback,
+    for attempt, cmd in enumerate(commands, start=1):
+        launch_line = (
+            f"[covebox-vllm] Launching vLLM attempt {attempt}/{len(commands)} "
+            f"(gpus={gpu_count}, vram={total_vram_gb:.1f}GB, weights={weight_gb:.1f}GB): "
+            + " ".join(c for c in cmd if c != api_key)
         )
-        print(
-            f"[covebox-vllm] Launching vLLM attempt {attempt + 1} "
-            f"(gpus={gpu_count}, vram={total_vram_gb:.1f}GB, weights={weight_gb:.1f}GB, fallback={safe_fallback}): "
-            + " ".join(c for c in cmd if c != api_key),
-            flush=True,
-        )
-        proc = subprocess.Popen(cmd)
+        print(launch_line, flush=True)
+        boot_log.add(launch_line)
+        proc, reader = boot_log.run(cmd)
         current_proc["proc"] = proc
         exit_code = proc.wait()
+        reader.join(timeout=5)
 
-        if exit_code == 0 or ever_ready.is_set():
+        if exit_code == 0 or ever_ready.is_set() or boot_timed_out.is_set() or stopping.is_set():
             break
-        if attempt == 0:
-            print(
-                f"[covebox-vllm] Attempt 1 exited with code {exit_code} before becoming healthy; "
-                "retrying with reduced memory profile...",
-                flush=True,
-            )
+        exit_line = f"[covebox-vllm] Attempt {attempt} exited with code {exit_code} before becoming healthy."
+        print(exit_line, flush=True)
+        boot_log.add(exit_line)
 
     stop_watchdog.set()
 
-    if exit_code != 0:
+    if exit_code != 0 or boot_timed_out.is_set():
         print(
             f"[covebox-vllm] vLLM exited unexpectedly ({exit_code}); self-terminating pod to stop billing.",
             flush=True,
         )
+        if not ever_ready.is_set() and not stopping.is_set():
+            hold_for_collection(boot_log, port, api_key, stopping)
         self_terminate_pod("vllm_exit")
     sys.exit(exit_code)
 

@@ -21,6 +21,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from boot_failure import BootLog, hold_for_collection, stop_process
+
 BOOT_STATE = {
     "phase": "resolving",
     "percent": 0,
@@ -345,10 +347,19 @@ def main():
     duration_sec = _parse_positive_int(os.environ.get("COVEBOX_DURATION_SECONDS"))
     max_boot_sec = _parse_positive_int(os.environ.get("COVEBOX_MAX_BOOT_SECONDS")) or 1500
 
+    box_api_key = None
+    if "--api-key" in passthrough[:-1]:
+        box_api_key = passthrough[passthrough.index("--api-key") + 1]
+    boot_log = BootLog(secrets=(box_api_key, hf_token, os.environ.get("RUNPOD_API_KEY")))
+    ever_ready = threading.Event()
+    boot_timed_out = threading.Event()
+    stopping = threading.Event()
+
     print("[covebox-engine] Launching llama-server...", flush=True)
-    proc = subprocess.Popen(exec_args)
+    proc, reader = boot_log.run(exec_args)
 
     def forward_sig(signum, _frame):
+        stopping.set()
         try:
             proc.terminate()
         except Exception:
@@ -359,17 +370,20 @@ def main():
 
     watchdog = threading.Thread(
         target=run_self_terminate_watchdog,
-        args=(proc, port, duration_sec, max_boot_sec),
+        args=(proc, port, duration_sec, max_boot_sec, ever_ready, boot_timed_out, boot_log),
         daemon=True,
     )
     watchdog.start()
 
     exit_code = proc.wait()
-    if exit_code != 0:
+    reader.join(timeout=5)
+    if exit_code != 0 or boot_timed_out.is_set():
         print(
             f"[covebox-engine] llama-server exited unexpectedly ({exit_code}); self-terminating pod to stop billing.",
             flush=True,
         )
+        if not ever_ready.is_set() and not stopping.is_set():
+            hold_for_collection(boot_log, port, box_api_key, stopping)
         self_terminate_pod("llama_server_exit")
     sys.exit(exit_code)
 
@@ -434,6 +448,9 @@ def run_self_terminate_watchdog(
     port: int,
     duration_sec: int | None,
     max_boot_sec: int,
+    ever_ready: threading.Event,
+    boot_timed_out: threading.Event,
+    boot_log: BootLog,
 ):
     """
     Autonomous failsafe watchdog:
@@ -450,20 +467,20 @@ def run_self_terminate_watchdog(
         if ready_at is None:
             if _is_local_health_ok(port):
                 ready_at = now
+                ever_ready.set()
+                boot_log.discard()
                 print(
                     f"[covebox-engine] Model online; failsafe timer armed ({duration_sec or 'auto-renew'}s).",
                     flush=True,
                 )
             elif now - boot_start >= max_boot_sec:
                 print(
-                    f"[covebox-engine] Boot exceeded {max_boot_sec}s without becoming healthy; self-terminating.",
+                    f"[covebox-engine] Boot exceeded {max_boot_sec}s without becoming healthy; stopping.",
                     flush=True,
                 )
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                self_terminate_pod("boot_timeout")
+                # main() reports the failure and terminates the pod
+                boot_timed_out.set()
+                stop_process(proc)
                 return
         elif duration_sec is not None:
             # 90s grace so Covebox's primary reaper terminates cleanly first
