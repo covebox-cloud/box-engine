@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 jobs:
-  build:
+  build-llama:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -23,11 +23,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push llama.cpp engine
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: Dockerfile
           push: true
           tags: |
             ghcr.io/covebox-cloud/box-engine:latest
             ghcr.io/covebox-cloud/box-engine:${{ github.sha }}
+
+  build-vllm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push vLLM engine
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.vllm
+          push: true
+          tags: |
+            ghcr.io/covebox-cloud/box-engine:vllm
+            ghcr.io/covebox-cloud/box-engine:vllm-${{ github.sha }}

@@ -1,0 +1,12 @@
+FROM vllm/vllm-openai:latest
+
+USER root
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends aria2 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY entrypoint-vllm.py /usr/local/bin/covebox-vllm-entrypoint.py
+RUN chmod +x /usr/local/bin/covebox-vllm-entrypoint.py
+
+ENTRYPOINT ["python3", "/usr/local/bin/covebox-vllm-entrypoint.py"]
