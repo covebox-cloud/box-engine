@@ -5,7 +5,7 @@ Wraps `vllm serve` for safetensors repositories (BF16, FP8, AWQ, GPTQ, NVFP4) wi
 1. Optional pre-warmed model cache (/workspace/models)
 2. 16-connection parallel safetensors downloads via aria2c
 3. Live /boot-status JSON telemetry on port 8080 until vLLM takes over
-4. Dynamic GPU tensor-parallelism & config.json max-model-len clamping
+4. Dynamic GPU tensor-parallelism, VRAM-aware headroom tuning, and config.json clamping
 5. Autonomous COVEBOX_DURATION_SECONDS / COVEBOX_MAX_BOOT_SECONDS & crash self-termination
 """
 
@@ -111,17 +111,27 @@ def parse_args(argv):
     return repo, alias, api_key, port, ctx_tokens
 
 
-def detect_gpu_count() -> int:
+def detect_gpu_inventory() -> tuple[int, float]:
+    """Returns (gpu_count, total_vram_gb)."""
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
             timeout=10,
         ).decode("utf-8")
-        lines = [line.strip() for line in out.splitlines() if line.strip()]
-        return max(1, len(lines))
+        mibs = []
+        for line in out.splitlines():
+            s = line.strip()
+            if s:
+                try:
+                    mibs.append(float(s))
+                except ValueError:
+                    pass
+        if mibs:
+            return len(mibs), sum(mibs) / 1024.0
     except Exception:
-        return 1
+        pass
+    return 1, 0.0
 
 
 def should_download_file(rfilename: str, has_safetensors: bool) -> bool:
@@ -169,7 +179,6 @@ def fetch_hf_repo_files(repo: str, hf_token: str | None):
             continue
         size = int(item.get("size") or (item.get("lfs") or {}).get("size") or 0)
         files.append({"rfilename": name, "size": size})
-    # Download small config/tokenizer files first, then large safetensors shards
     files.sort(key=lambda f: (1 if f["rfilename"].lower().endswith(".safetensors") else 0, f["rfilename"]))
     return files
 
@@ -234,8 +243,6 @@ def download_repo_with_aria2(repo: str, files, target_root: str, hf_token: str |
     watcher.start()
 
     try:
-        # Batch download via aria2c input file with 4 concurrent files x 16 streams
-        # for maximum throughput across multi-shard safetensors repositories.
         input_lines = []
         pending_count = 0
         for item, dest_path in zip(files, local_paths):
@@ -308,7 +315,7 @@ def inspect_local_config(model_dir: str) -> dict:
         return {}
 
 
-def resolve_max_model_len(cfg: dict, requested_ctx: int) -> int:
+def resolve_max_model_len(cfg: dict, requested_ctx: int, headroom_gb: float) -> int:
     candidates = []
     for obj in (
         cfg,
@@ -319,9 +326,102 @@ def resolve_max_model_len(cfg: dict, requested_ctx: int) -> int:
             val = obj.get(key)
             if isinstance(val, int) and val >= 1024:
                 candidates.append(val)
-    if candidates:
-        return max(2048, min(requested_ctx, min(candidates)))
-    return max(2048, requested_ctx)
+
+    target = min(requested_ctx, min(candidates)) if candidates else requested_ctx
+
+    # When weights occupy most of VRAM, cap context cleanly so KV + Mamba states fit
+    if headroom_gb > 0:
+        if headroom_gb < 18:
+            target = min(target, 24576)
+        elif headroom_gb < 28:
+            target = min(target, 32768)
+        elif headroom_gb < 42:
+            target = min(target, 65536)
+
+    return max(4096, target)
+
+
+def build_vllm_command(
+    vllm_bin: str,
+    model_target: str,
+    port: int,
+    gpu_count: int,
+    total_vram_gb: float,
+    weight_gb: float,
+    cfg: dict,
+    requested_ctx: int,
+    alias: str | None,
+    api_key: str | None,
+    safe_fallback: bool = False,
+) -> list[str]:
+    headroom_gb = max(0.0, total_vram_gb - weight_gb) if total_vram_gb > 0 and weight_gb > 0 else 48.0
+    tight_vram = safe_fallback or headroom_gb < 28.0
+    max_len = (
+        min(16384, resolve_max_model_len(cfg, requested_ctx, headroom_gb))
+        if safe_fallback
+        else resolve_max_model_len(cfg, requested_ctx, headroom_gb)
+    )
+    max_seqs = 2 if safe_fallback else (4 if tight_vram else 16)
+    gpu_util = "0.94" if tight_vram else "0.92"
+
+    cmd = [
+        vllm_bin,
+        "serve",
+        model_target,
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(port),
+        "--tensor-parallel-size",
+        str(gpu_count),
+        "--gpu-memory-utilization",
+        gpu_util,
+        "--max-model-len",
+        str(max_len),
+        "--max-num-seqs",
+        str(max_seqs),
+        "--max-num-batched-tokens",
+        "8192",
+        "--trust-remote-code",
+    ]
+
+    if alias:
+        cmd.extend(["--served-model-name", alias])
+    if api_key:
+        cmd.extend(["--api-key", api_key])
+
+    # Tight VRAM: skip multi-GB CUDA graph capture peak and cut startup time
+    if tight_vram:
+        cmd.append("--enforce-eager")
+
+    # Respect calibrated FP8 KV cache when present in config.json (cuts KV VRAM in half)
+    quant_cfg = cfg.get("quantization_config")
+    if isinstance(quant_cfg, dict):
+        kv_scheme = quant_cfg.get("kv_cache_scheme")
+        if isinstance(kv_scheme, dict) and kv_scheme.get("num_bits") == 8:
+            cmd.extend(["--kv-cache-dtype", "fp8"])
+
+    # Hybrid Mamba / Nemotron / VL models: trim SSM cache + multimodal dummy video buffers
+    model_type = str(cfg.get("model_type") or "").lower()
+    archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
+    is_mamba = "nemotron" in model_type or "mamba" in model_type or "nemotron" in archs
+    is_vl = (
+        "vl" in model_type
+        or "omni" in model_type
+        or "vision" in model_type
+        or "vl" in archs
+        or "omni" in archs
+        or isinstance(cfg.get("vision_config"), dict)
+    )
+
+    if is_mamba:
+        cmd.extend(["--mamba-ssm-cache-dtype", "float16"])
+
+    if is_vl and tight_vram:
+        # Prevent vLLM multimodal profiler from allocating 10+ GB of dummy video frames
+        cmd.extend(["--limit-mm-per-prompt", '{"image": 2, "video": 0}'])
+
+    return cmd
 
 
 def _parse_positive_int(raw: str | None) -> int | None:
@@ -378,19 +478,22 @@ def self_terminate_pod(reason: str):
 
 
 def run_self_terminate_watchdog(
-    proc: subprocess.Popen,
+    get_proc,
     port: int,
     duration_sec: int | None,
     max_boot_sec: int,
+    ever_ready_event: threading.Event,
+    stop_event: threading.Event,
 ):
     boot_start = time.monotonic()
     ready_at: float | None = None
 
-    while proc.poll() is None:
+    while not stop_event.is_set():
         now = time.monotonic()
         if ready_at is None:
             if _is_local_health_ok(port):
                 ready_at = now
+                ever_ready_event.set()
                 print(
                     f"[covebox-vllm] Model online; failsafe timer armed ({duration_sec or 'auto-renew'}s).",
                     flush=True,
@@ -400,10 +503,12 @@ def run_self_terminate_watchdog(
                     f"[covebox-vllm] Boot exceeded {max_boot_sec}s without becoming healthy; self-terminating.",
                     flush=True,
                 )
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                proc = get_proc()
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
                 self_terminate_pod("boot_timeout")
                 return
         elif duration_sec is not None:
@@ -412,14 +517,16 @@ def run_self_terminate_watchdog(
                     f"[covebox-vllm] Pass duration ({duration_sec}s) elapsed; self-terminating pod.",
                     flush=True,
                 )
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                proc = get_proc()
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
                 self_terminate_pod("duration_expired")
                 return
 
-        time.sleep(5)
+        stop_event.wait(5)
 
 
 def main():
@@ -441,8 +548,14 @@ def main():
 
     model_target = repo
     cfg = {}
+    weight_gb = 0.0
     try:
         files = fetch_hf_repo_files(repo, hf_token)
+        weight_gb = sum(
+            max(0, item["size"])
+            for item in files
+            if item["rfilename"].lower().endswith(".safetensors")
+        ) / 1e9
         if files:
             cached = check_cached_repo("/workspace/models", repo_slug, files)
             if cached:
@@ -473,57 +586,71 @@ def main():
         server.shutdown()
         server.server_close()
 
-    gpu_count = detect_gpu_count()
-    max_len = resolve_max_model_len(cfg, ctx_tokens)
-
+    gpu_count, total_vram_gb = detect_gpu_inventory()
     vllm_bin = shutil.which("vllm") or "vllm"
-    cmd = [
-        vllm_bin,
-        "serve",
-        model_target,
-        "--host",
-        "0.0.0.0",
-        "--port",
-        str(port),
-        "--tensor-parallel-size",
-        str(gpu_count),
-        "--gpu-memory-utilization",
-        "0.92",
-        "--max-model-len",
-        str(max_len),
-        "--trust-remote-code",
-    ]
-    if alias:
-        cmd.extend(["--served-model-name", alias])
-    if api_key:
-        cmd.extend(["--api-key", api_key])
 
     duration_sec = _parse_positive_int(os.environ.get("COVEBOX_DURATION_SECONDS"))
     max_boot_sec = _parse_positive_int(os.environ.get("COVEBOX_MAX_BOOT_SECONDS")) or 1500
 
-    print(
-        f"[covebox-vllm] Launching vLLM (tp={gpu_count}, max_len={max_len}, alias={alias or repo})...",
-        flush=True,
-    )
-    proc = subprocess.Popen(cmd)
+    current_proc = {"proc": None}
+    ever_ready = threading.Event()
+    stop_watchdog = threading.Event()
 
     def forward_sig(signum, _frame):
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+        p = current_proc["proc"]
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
     signal.signal(signal.SIGTERM, forward_sig)
     signal.signal(signal.SIGINT, forward_sig)
 
     watchdog = threading.Thread(
         target=run_self_terminate_watchdog,
-        args=(proc, port, duration_sec, max_boot_sec),
+        args=(lambda: current_proc["proc"], port, duration_sec, max_boot_sec, ever_ready, stop_watchdog),
         daemon=True,
     )
     watchdog.start()
 
-    exit_code = proc.wait()
+    exit_code = 1
+    for attempt in (0, 1):
+        safe_fallback = attempt == 1
+        cmd = build_vllm_command(
+            vllm_bin=vllm_bin,
+            model_target=model_target,
+            port=port,
+            gpu_count=gpu_count,
+            total_vram_gb=total_vram_gb,
+            weight_gb=weight_gb,
+            cfg=cfg,
+            requested_ctx=ctx_tokens,
+            alias=alias,
+            api_key=api_key,
+            safe_fallback=safe_fallback,
+        )
+        print(
+            f"[covebox-vllm] Launching vLLM attempt {attempt + 1} "
+            f"(gpus={gpu_count}, vram={total_vram_gb:.1f}GB, weights={weight_gb:.1f}GB, fallback={safe_fallback}): "
+            + " ".join(c for c in cmd if c != api_key),
+            flush=True,
+        )
+        proc = subprocess.Popen(cmd)
+        current_proc["proc"] = proc
+        exit_code = proc.wait()
+
+        if exit_code == 0 or ever_ready.is_set():
+            break
+        if attempt == 0:
+            print(
+                f"[covebox-vllm] Attempt 1 exited with code {exit_code} before becoming healthy; "
+                "retrying with reduced memory profile...",
+                flush=True,
+            )
+
+    stop_watchdog.set()
+
     if exit_code != 0:
         print(
             f"[covebox-vllm] vLLM exited unexpectedly ({exit_code}); self-terminating pod to stop billing.",
