@@ -1,4 +1,5 @@
-FROM ghcr.io/ggml-org/llama.cpp:server-cuda
+# Keep in step with LLAMA_CPP_ARCHITECTURES in the covebox repository
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda-b13681
 
 USER root
 

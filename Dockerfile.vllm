@@ -1,3 +1,4 @@
+# Keep in step with VLLM_ARCHITECTURES in the covebox repository
 FROM vllm/vllm-openai:v0.35.0
 
 USER root

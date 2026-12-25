@@ -443,6 +443,7 @@ def build_vllm_command(
     api_key: str | None,
     safe_fallback: bool = False,
     full_ctx: bool = False,
+    cuda_graphs: bool = False,
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
 ) -> list[str]:
@@ -490,8 +491,10 @@ def build_vllm_command(
     if api_key:
         cmd.extend(["--api-key", api_key])
 
-    # Tight VRAM: skip multi-GB CUDA graph capture peak and cut startup time
-    if tight_vram:
+    # Tight VRAM: skip CUDA graph capture. Eager mode is several times slower for MoE models
+    # (Nemotron 120B: 19 tok/s no matter how many requests run), so it is only the fallback.
+    # vLLM takes the memory for the graphs out of the --gpu-memory-utilization budget.
+    if tight_vram and not cuda_graphs:
         cmd.append("--enforce-eager")
 
     # Respect calibrated FP8 KV cache when present in config.json (cuts KV VRAM in half)
@@ -530,9 +533,14 @@ def build_vllm_command(
 
 
 def build_launch_commands(**kwargs) -> list[list[str]]:
-    """Launch attempts in order: full context, conservative context, then minimal memory."""
+    """Launch attempts in order: fast, eager, conservative context, then minimal memory."""
     commands = []
-    for profile in ({"full_ctx": True}, {}, {"safe_fallback": True}):
+    for profile in (
+        {"full_ctx": True, "cuda_graphs": True},
+        {"full_ctx": True},
+        {},
+        {"safe_fallback": True},
+    ):
         cmd = build_vllm_command(**kwargs, **profile)
         if cmd not in commands:
             commands.append(cmd)
